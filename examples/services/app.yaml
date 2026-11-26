@@ -1,0 +1,8 @@
+command: /usr/local/bin/app --port 8080
+working_dir: /app
+env:
+  RUST_LOG: info
+  DATABASE_URL: postgres://db/app
+depends_on: [db]
+start_delay_ms: 500
+restart: on-failure

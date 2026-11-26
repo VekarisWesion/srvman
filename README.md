@@ -1,0 +1,179 @@
+# srvman
+
+一个只做一件事的容器 PID 1：读取 YAML，启动服务，管理服务，按配置重启服务。
+
+没有 systemd，没有 socket activation，没有额外的编排层。整个程序是单个 Rust 二进制，动态链接 glibc。
+
+## 设计取舍
+
+- **单线程事件循环**：`signalfd` + `poll`，不引入 async runtime，也不创建线程。
+- **PID 1 职责**：屏蔽并处理 `SIGCHLD` / `SIGTERM` / `SIGINT` / `SIGQUIT`，集中 `waitpid(-1)` 回收所有子进程，包括被服务遗弃的孤儿进程。
+- **进程组**：每个服务用 `setpgid(0, 0)` 放进独立进程组。停止服务时向整个进程组发信号，shell 启动的子进程不会漏掉；服务主进程退出后，进程组里残留的进程会被清理。
+- **启动时机**：`autostart` 决定是否随 srvman 启动，`start_delay_ms` 决定延迟多久；依赖的延迟会顺延依赖它的服务。`depends_on` 只保证启动顺序，不做健康检查。`ctl start` 是立即启动，不受延迟影响。
+- **重启**：`always` / `on-failure` / `never`。手动 `stop` 会取消自动重启；手动 `restart` 先发 `SIGTERM`，等旧进程退出后再拉起，避免端口冲突。`stop` / `restart` 等待超过 `stop_timeout_ms` 后会向进程组发 `SIGKILL`，不会无限等待。
+- **控制面**：Unix socket，权限 `0600`。协议是“一行文本请求，一行 JSON 响应”，用 `socat` 也能操作。
+
+## 构建
+
+在宿主机或 CI 里编译，不要把编译步骤放进运行时镜像：
+
+```sh
+cargo build --release
+```
+
+产物：
+
+```text
+target/release/srvman
+```
+
+二进制动态链接 glibc，目标镜像需要有 glibc（Debian、Ubuntu 等），不能直接放进 `scratch` 或 Alpine。
+
+## 配置
+
+主配置只负责告诉 srvman 去哪个目录找服务配置：
+
+```yaml
+# /etc/srvman.yaml
+services_dir: /etc/srvman.d
+```
+
+`services_dir` 可以是相对路径，相对主配置文件所在目录解析。
+
+每个服务一个文件，**文件名去掉 `.yaml` / `.yml` 就是服务名**，文件里不再写 `name`：
+
+```yaml
+# /etc/srvman.d/db.yaml
+command: ["/usr/local/bin/db", "--data", "/var/lib/db"]
+restart: always
+restart_delay_ms: 2000
+stop_timeout_ms: 10000
+```
+
+```yaml
+# /etc/srvman.d/app.yaml
+command: /usr/local/bin/app --port 8080
+working_dir: /app
+env:
+  RUST_LOG: info
+  DATABASE_URL: postgres://db/app
+depends_on: [db]
+start_delay_ms: 500
+restart: on-failure
+```
+
+```yaml
+# /etc/srvman.d/worker.yaml
+command: ["/usr/local/bin/worker"]
+autostart: false
+restart: never
+```
+
+只读取目录下的 `.yaml` 和 `.yml` 文件，其他文件忽略；服务按文件名排序。目录为空、文件名重复、写了 `name`、命令为空、依赖未知或依赖成环，都会直接导致 srvman 退出，而不是带病运行。
+
+服务字段：
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `command` | 必填 | 字符串表示交给 `/bin/sh -c`；数组表示直接 exec，不经过 shell |
+| `working_dir` | 继承 srvman | 工作目录 |
+| `env` | 空 | 追加到继承环境之上的环境变量 |
+| `autostart` | `true` | srvman 启动时是否自动启动 |
+| `start_delay_ms` | `0` | 自动启动延迟，单位毫秒 |
+| `restart` | `on-failure` | `always`、`on-failure`、`never` |
+| `restart_delay_ms` | `1000` | 重启前固定等待时间 |
+| `stop_timeout_ms` | `5000` | 停止时等待多久后 `SIGKILL` |
+| `depends_on` | 空 | 启动顺序依赖；只影响启动顺序，不级联停止 |
+
+完整示例见 [examples/srvman.yaml](examples/srvman.yaml) 和 [examples/services/](examples/services/)。
+
+## 使用
+
+```sh
+/srvman --config /etc/srvman.yaml
+```
+
+也可以用环境变量：
+
+```sh
+SRVMAN_CONFIG=/etc/srvman.yaml SRVMAN_SOCKET=/run/srvman.sock /srvman
+```
+
+控制：
+
+```sh
+/srvman ctl list
+/srvman ctl status app
+/srvman ctl start app
+/srvman ctl stop app
+/srvman ctl restart app
+```
+
+做一个 `srvmanctl` 符号链接后可以少打几个字：
+
+```sh
+ln -s /srvman /usr/local/bin/srvmanctl
+srvmanctl list
+```
+
+直接走 socket：
+
+```sh
+printf 'list\n' | socat - UNIX-CONNECT:/run/srvman.sock
+```
+
+响应示例：
+
+```json
+{"ok":true,"data":[{"name":"app","state":"running","pid":42,"restarts":0,"last_exit":null,"autostart":true,"restart":"on-failure","pending_in_ms":null}]}
+```
+
+## 在容器里运行
+
+先在宿主机执行 `cargo build --release`，再把编译好的二进制放进镜像：
+
+```dockerfile
+FROM debian:bookworm-slim
+COPY target/release/srvman /srvman
+COPY examples/srvman.yaml /etc/srvman/srvman.yaml
+COPY examples/services /etc/srvman/services
+ENTRYPOINT ["/srvman", "--config", "/etc/srvman/srvman.yaml"]
+```
+
+把 Dockerfile 放在 `srvman/` 目录，并在该目录构建：
+
+```sh
+docker build -t myapp .
+```
+
+`COPY` 使用的是宿主机上的 `target/release/srvman`，镜像里没有 Rust 工具链。宿主机架构和 glibc 版本要与基础镜像兼容，建议同样使用 Debian bookworm。
+
+`/bin/sh` 只在 `command` 写成字符串时需要，Debian 镜像自带。
+
+## 行为边界
+
+- `depends_on` 只保证依赖先启动，不等待端口就绪，也不做健康检查。需要就绪判断时，应在服务自身或入口脚本里解决。
+- 关闭时所有服务同时收到 `SIGTERM`，等待各自 `stop_timeout_ms` 中最长的一个，然后统一 `SIGKILL`；不会按依赖反序停止。
+- 重启使用固定延迟，没有指数退避，也没有重启次数上限。配置写错导致秒退时，请用 `restart_delay_ms` 控制频率。
+- 服务日志直接继承 srvman 的 stdout/stderr，不落盘、不轮转、不按服务加前缀。
+- 修改 YAML 后需要重启 srvman（通常就是重启容器），没有配置热加载。
+- 不切换用户、不设置 rlimit、不创建 cgroup，这些交给容器运行时。
+- srvman 必须以 PID 1 运行。不要再叠加 Docker 的 `--init`，否则会出现两个 PID 1 管理器。
+
+## 文件
+
+```text
+srvman/
+├── examples/
+│   ├── srvman.yaml          # 主配置
+│   └── services/            # 每个文件一个服务
+│       ├── app.yaml
+│       ├── db.yaml
+│       └── worker.yaml
+├── Cargo.toml
+└── src/
+    ├── main.rs          # 参数分派：srvman / srvman ctl
+    ├── config.rs        # 主配置、服务目录、校验、拓扑排序
+    ├── srvman.rs        # PID 1 事件循环、进程管理、服务状态机
+    └── ctl.rs           # 控制客户端
+```

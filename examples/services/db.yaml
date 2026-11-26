@@ -1,0 +1,4 @@
+command: ["/usr/local/bin/db", "--data", "/var/lib/db"]
+restart: always
+restart_delay_ms: 2000
+stop_timeout_ms: 10000
