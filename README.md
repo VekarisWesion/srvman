@@ -11,7 +11,7 @@
 - **进程组**：每个服务用 `setpgid(0, 0)` 放进独立进程组。停止服务时向整个进程组发信号，shell 启动的子进程不会漏掉；服务主进程退出后，进程组里残留的进程会被清理。
 - **启动时机**：`autostart` 决定是否随 srvman 启动，`start_delay_ms` 决定延迟多久；依赖的延迟会顺延依赖它的服务。`depends_on` 只保证启动顺序，不做健康检查。`ctl start` 是立即启动，不受延迟影响。
 - **重启**：`always` / `on-failure` / `never`。手动 `stop` 会取消自动重启；手动 `restart` 先发 `SIGTERM`，等旧进程退出后再拉起，避免端口冲突。`stop` / `restart` 等待超过 `stop_timeout_ms` 后会向进程组发 `SIGKILL`，不会无限等待。
-- **控制面**：Unix socket，权限 `0600`。协议是“一行文本请求，一行 JSON 响应”，用 `socat` 也能操作。
+- **控制面**：Unix socket，权限 `0600`，只有属主能连接。默认先尝试 `/run/srvman.sock`，不可用（例如普通用户没有 `/run` 写权限）时回退到 `$XDG_RUNTIME_DIR/srvman.sock`。协议是“一行文本请求，一行 JSON 响应”，用 `socat` 也能操作。
 
 ## 构建
 
@@ -85,6 +85,30 @@ restart: never
 | `stop_timeout_ms` | `5000` | 停止时等待多久后 `SIGKILL` |
 | `depends_on` | 空 | 启动顺序依赖；只影响启动顺序，不级联停止 |
 
+### Specifier 展开
+
+`command`、`working_dir` 和 `env` 的值支持一组简化的 systemd 风格 specifier：
+
+| Specifier | 含义 |
+| --- | --- |
+| `%h` | 当前用户 home。`$HOME` 为空时，root 用 `/root`，其他用户用 `/` |
+| `%u` | 当前用户名。优先 `$USER`、`$LOGNAME`，否则 root 或数字 UID |
+| `%U` | 当前有效 UID |
+| `%H` | 主机名。优先 `$HOSTNAME`，否则读 `/proc/sys/kernel/hostname` |
+| `%t` | `$XDG_RUNTIME_DIR`，未设置时为 `/run` |
+| `%%` | 一个字面量 `%` |
+
+例如：
+
+```yaml
+command: ["%h/bin/app", "--config", "%h/.config/app.yaml"]
+working_dir: "%h"
+env:
+  APP_HOME: "%h"
+```
+
+不认识的 `%x` 原样保留，因此 `date +%s` 这类 shell 命令不会被误改；只有上面列出的序列会被替换。服务名、`depends_on` 和主配置文件本身不做展开。
+
 完整示例见 [examples/srvman.yaml](examples/srvman.yaml) 和 [examples/services/](examples/services/)。
 
 ## 使用
@@ -98,6 +122,15 @@ restart: never
 ```sh
 SRVMAN_CONFIG=/etc/srvman.yaml SRVMAN_SOCKET=/run/srvman.sock /srvman
 ```
+
+不指定 `--socket` 或 `SRVMAN_SOCKET` 时，按顺序尝试：
+
+1. `/run/srvman.sock`
+2. `$XDG_RUNTIME_DIR/srvman.sock`
+
+第一个能成功 bind 的路径会被采用；`srvman ctl` 也按同样顺序查找，连接失败或权限不足就尝试下一个。实际使用的路径会打印在启动日志第一行。
+
+指定了 `--socket` 或 `SRVMAN_SOCKET` 时只使用该路径，不再回退。
 
 控制：
 
@@ -116,7 +149,7 @@ ln -s /srvman /usr/local/bin/srvmanctl
 srvmanctl list
 ```
 
-直接走 socket：
+直接走 socket（把路径换成启动日志里实际使用的那个）：
 
 ```sh
 printf 'list\n' | socat - UNIX-CONNECT:/run/srvman.sock

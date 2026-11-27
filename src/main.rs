@@ -1,5 +1,7 @@
 mod config;
 mod ctl;
+mod socket;
+mod specifier;
 mod srvman;
 
 use std::env;

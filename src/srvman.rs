@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::config::{Command as ServiceCommand, Config, RestartPolicy, ServiceConfig};
+use crate::socket;
 
 #[derive(Clone, Copy, Debug)]
 enum State {
@@ -124,11 +125,11 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn new(services: Vec<ServiceConfig>, socket_path: PathBuf) -> io::Result<Self> {
+    fn new(services: Vec<ServiceConfig>, socket_paths: Vec<PathBuf>) -> io::Result<Self> {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
-        let listener = bind_socket(&socket_path)?;
+        let (listener, socket_path) = bind_first(&socket_paths)?;
         let signals = Signals::new()?;
         let services = services
             .into_iter()
@@ -675,6 +676,22 @@ impl Supervisor {
     }
 }
 
+fn bind_first(paths: &[PathBuf]) -> io::Result<(UnixListener, PathBuf)> {
+    let mut errors = Vec::new();
+    for path in paths {
+        match bind_socket(path) {
+            Ok(listener) => return Ok((listener, path.clone())),
+            Err(error) => errors.push(format!("{}: {error}", path.display())),
+        }
+    }
+    let message = if errors.is_empty() {
+        "no socket paths configured".to_string()
+    } else {
+        format!("no usable socket ({})", errors.join("; "))
+    };
+    Err(io::Error::new(io::ErrorKind::Other, message))
+}
+
 fn bind_socket(path: &Path) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -686,7 +703,12 @@ fn bind_socket(path: &Path) -> io::Result<UnixListener> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let listener = UnixListener::bind(path)?;
+    let old_umask = unsafe { libc::umask(0o077) };
+    let bound = UnixListener::bind(path);
+    unsafe {
+        libc::umask(old_umask);
+    }
+    let listener = bound?;
     listener.set_nonblocking(true)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(listener)
@@ -764,9 +786,7 @@ pub fn run(args: Vec<String>) -> i32 {
     let mut config_path = env::var_os("SRVMAN_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/etc/srvman.yaml"));
-    let mut socket_path = env::var_os("SRVMAN_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/srvman.sock"));
+    let mut socket_override = env::var_os("SRVMAN_SOCKET").map(PathBuf::from);
 
     let mut index = 0;
     while index < args.len() {
@@ -785,7 +805,7 @@ pub fn run(args: Vec<String>) -> i32 {
                     eprintln!("srvman: --socket needs a path");
                     return 2;
                 };
-                socket_path = PathBuf::from(value);
+                socket_override = Some(PathBuf::from(value));
             }
             "-h" | "--help" => {
                 print_usage();
@@ -818,7 +838,8 @@ pub fn run(args: Vec<String>) -> i32 {
             return 1;
         }
     };
-    let mut supervisor = match Supervisor::new(config.services, socket_path) {
+    let socket_paths = socket_override.map_or_else(socket::candidates, |path| vec![path]);
+    let mut supervisor = match Supervisor::new(config.services, socket_paths) {
         Ok(supervisor) => supervisor,
         Err(error) => {
             eprintln!("srvman: cannot start: {error}");
@@ -834,7 +855,8 @@ fn print_usage() {
          \n\
          The process reads a YAML service file and supervises its services.\n\
          Default config: $SRVMAN_CONFIG or /etc/srvman.yaml\n\
-         Default socket: $SRVMAN_SOCKET or /run/srvman.sock\n\
+         Default socket: $SRVMAN_SOCKET, else /run/srvman.sock,\n\
+         else $XDG_RUNTIME_DIR/srvman.sock\n\
          \n\
          Control a running srvman with: srvman ctl <command> [name]\n\
          Commands: list, status NAME, start NAME, stop NAME, restart NAME"

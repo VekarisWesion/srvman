@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::specifier;
+
 #[derive(Debug)]
 pub struct Config {
     pub services: Vec<ServiceConfig>,
@@ -85,6 +87,25 @@ fn default_stop_timeout() -> u64 {
     5_000
 }
 
+impl ServiceConfig {
+    fn expand_specifiers(&mut self) {
+        match &mut self.command {
+            Command::Shell(line) => *line = specifier::expand(line),
+            Command::Argv(args) => {
+                for arg in args {
+                    *arg = specifier::expand(arg);
+                }
+            }
+        }
+        if let Some(dir) = self.working_dir.take() {
+            self.working_dir = Some(PathBuf::from(specifier::expand(&dir.to_string_lossy())));
+        }
+        for value in self.env.values_mut() {
+            *value = specifier::expand(value);
+        }
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         let text =
@@ -135,6 +156,7 @@ impl Config {
             let mut service: ServiceConfig = serde_yaml::from_str(&text)
                 .map_err(|e| format!("invalid YAML in {}: {e}", file.display()))?;
             service.name = name.to_owned();
+            service.expand_specifiers();
             services.push(service);
         }
 

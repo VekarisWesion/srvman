@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::socket;
+
 pub fn run(args: Vec<String>) -> i32 {
-    let mut socket = env::var_os("SRVMAN_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/srvman.sock"));
+    let mut socket_override = env::var_os("SRVMAN_SOCKET").map(PathBuf::from);
     let mut words = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -20,7 +20,7 @@ pub fn run(args: Vec<String>) -> i32 {
                     eprintln!("srvman ctl: --socket needs a path");
                     return 2;
                 };
-                socket = PathBuf::from(value);
+                socket_override = Some(PathBuf::from(value));
             }
             "-h" | "--help" => {
                 print_usage();
@@ -42,13 +42,11 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     };
 
-    let mut stream = match UnixStream::connect(&socket) {
+    let socket_paths = socket_override.map_or_else(socket::candidates, |path| vec![path]);
+    let mut stream = match connect_first(&socket_paths) {
         Ok(stream) => stream,
         Err(error) => {
-            eprintln!(
-                "srvman ctl: cannot connect to {}: {error}",
-                socket.display()
-            );
+            eprintln!("srvman ctl: {error}");
             return 1;
         }
     };
@@ -92,6 +90,22 @@ pub fn run(args: Vec<String>) -> i32 {
     }
 }
 
+fn connect_first(paths: &[PathBuf]) -> Result<UnixStream, String> {
+    let mut errors = Vec::new();
+    for path in paths {
+        match UnixStream::connect(path) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => errors.push(format!("{}: {error}", path.display())),
+        }
+    }
+    let message = if errors.is_empty() {
+        "no socket paths configured".to_string()
+    } else {
+        format!("cannot connect to any socket ({})", errors.join("; "))
+    };
+    Err(message)
+}
+
 fn print_usage() {
     println!(
         "usage: srvman ctl [--socket PATH] <command> [name]\n\
@@ -103,6 +117,7 @@ fn print_usage() {
            stop NAME        stop a service\n\
            restart NAME     restart a service\n\
          \n\
-         default socket: $SRVMAN_SOCKET or /run/srvman.sock"
+         default socket: $SRVMAN_SOCKET, else /run/srvman.sock,\n\
+         else $XDG_RUNTIME_DIR/srvman.sock"
     );
 }
