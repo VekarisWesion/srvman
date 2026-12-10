@@ -689,7 +689,7 @@ fn bind_first(paths: &[PathBuf]) -> io::Result<(UnixListener, PathBuf)> {
     } else {
         format!("no usable socket ({})", errors.join("; "))
     };
-    Err(io::Error::new(io::ErrorKind::Other, message))
+    Err(io::Error::other(message))
 }
 
 fn bind_socket(path: &Path) -> io::Result<UnixListener> {
