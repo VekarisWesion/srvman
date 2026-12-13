@@ -2,7 +2,7 @@
 
 一个只做一件事的容器 PID 1：读取 YAML，启动服务，管理服务，按配置重启服务。
 
-没有 systemd，没有 socket activation，没有额外的编排层。整个程序是单个 Rust 二进制，动态链接 glibc。
+没有 systemd，没有 socket activation，没有额外的编排层。整个程序是单个 Rust 二进制，静态链接 musl，可以直接放进 `scratch` 镜像。
 
 ## 设计取舍
 
@@ -15,7 +15,14 @@
 
 ## 构建
 
-在宿主机或 CI 里编译，不要把编译步骤放进运行时镜像：
+需要 Linux x86_64、Rust 的 musl target，以及 `musl-gcc`：
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+# Debian/Ubuntu 的 musl-gcc 在 musl-tools 包里
+```
+
+仓库里的 `.cargo/config.toml` 已经把默认 target 设为 musl，直接编译即可：
 
 ```sh
 cargo build --release
@@ -24,10 +31,10 @@ cargo build --release
 产物：
 
 ```text
-target/release/srvman
+target/x86_64-unknown-linux-musl/release/srvman
 ```
 
-二进制动态链接 glibc，目标镜像需要有 glibc（Debian、Ubuntu 等），不能直接放进 `scratch` 或 Alpine。
+它是 static-pie，静态链接 musl，不依赖 glibc，也不依赖目标镜像里的任何 `.so`。
 
 ## 配置
 
@@ -163,13 +170,14 @@ printf 'list\n' | socat - UNIX-CONNECT:/run/srvman.sock
 
 ## 在容器里运行
 
-先在宿主机执行 `cargo build --release`，再把编译好的二进制放进镜像：
+先在宿主机执行 `cargo build --release`，再把静态二进制放进镜像：
 
 ```dockerfile
-FROM debian:bookworm-slim
-COPY target/release/srvman /srvman
+FROM scratch
+COPY target/x86_64-unknown-linux-musl/release/srvman /srvman
 COPY examples/srvman.yaml /etc/srvman/srvman.yaml
 COPY examples/services /etc/srvman/services
+# 再把你的静态服务二进制 COPY 到 /usr/local/bin
 ENTRYPOINT ["/srvman", "--config", "/etc/srvman/srvman.yaml"]
 ```
 
@@ -179,9 +187,9 @@ ENTRYPOINT ["/srvman", "--config", "/etc/srvman/srvman.yaml"]
 docker build -t myapp .
 ```
 
-`COPY` 使用的是宿主机上的 `target/release/srvman`，镜像里没有 Rust 工具链。宿主机架构和 glibc 版本要与基础镜像兼容，建议同样使用 Debian bookworm。
+`COPY` 使用的是宿主机上的 `target/x86_64-unknown-linux-musl/release/srvman`，镜像里没有 Rust 工具链。二进制静态链接，不再受宿主机和镜像 glibc 版本影响。
 
-`/bin/sh` 只在 `command` 写成字符串时需要，Debian 镜像自带。
+`scratch` 里没有 `/bin/sh`，所以示例服务的 `command` 要么改成数组形式，要么在镜像里另外放入一个 shell；`examples/services/app.yaml` 目前是字符串形式，仅作配置示例。
 
 ## 行为边界
 
@@ -197,6 +205,8 @@ docker build -t myapp .
 
 ```text
 srvman/
+├── .cargo/
+│   └── config.toml      # 默认 musl target 和 musl-gcc linker
 ├── examples/
 │   ├── srvman.yaml          # 主配置
 │   └── services/            # 每个文件一个服务
@@ -207,6 +217,8 @@ srvman/
 └── src/
     ├── main.rs          # 参数分派：srvman / srvman ctl
     ├── config.rs        # 主配置、服务目录、校验、拓扑排序
+    ├── specifier.rs     # %h / %u / %U / %H / %t / %% 展开
+    ├── socket.rs        # 控制 socket 路径候选
     ├── srvman.rs        # PID 1 事件循环、进程管理、服务状态机
     └── ctl.rs           # 控制客户端
 ```
